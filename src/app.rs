@@ -460,6 +460,8 @@ pub struct App {
     worker_cancel: Option<Arc<AtomicBool>>,
     /// 预取任务代次；每次停止/启动都会推进，提交与取消共用同一闸门。
     worker_gate: Arc<TaskGate>,
+    /// 预取线程是否允许联网：屏保未激活时为 `false`，只从本地缓存预热。
+    network_allowed: Arc<AtomicBool>,
 
     status: Shared,
     config_path: Option<PathBuf>,
@@ -530,6 +532,8 @@ impl App {
         } else {
             None
         };
+        // 常驻模式启动时窗口是隐藏的，预取线程只允许读缓存；非常驻模式一启动就全屏。
+        let watch_is_immediate = watch.is_none();
         Self {
             cfg,
             preview,
@@ -543,6 +547,8 @@ impl App {
             pending_slide: None,
             worker_cancel: None,
             worker_gate: Arc::new(TaskGate::default()),
+            // 非常驻模式一启动就全屏，可以直接联网；常驻模式要等真正全屏后才允许。
+            network_allowed: Arc::new(AtomicBool::new(watch_is_immediate)),
             status,
             config_path,
             platform: None,
@@ -643,6 +649,8 @@ impl App {
             .run_app(&mut self)
             .map_err(|e| format!("事件循环异常: {e}"));
         self.platform = None;
+        // 退出/重启前把节流中的索引改动落盘。
+        self.cache.flush_index();
         result?;
         Ok(if self.restart_requested {
             RunOutcome::Restart
@@ -797,6 +805,9 @@ impl App {
             (size.width.max(1), size.height.max(1))
         });
 
+        // 真正要全屏了：允许预取线程联网补充新封面（整体仍是缓存优先）。
+        self.network_allowed.store(true, Ordering::Relaxed);
+
         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         window.set_visible(true);
         window.focus_window();
@@ -844,6 +855,8 @@ impl App {
     /// 有人动了：收起屏保，回到常驻等待。
     fn hide_screensaver(&mut self, now: Instant) {
         log_info!("收起屏保");
+        // 收起后预取线程不再联网，只用本地缓存预热。
+        self.network_allowed.store(false, Ordering::Relaxed);
         self.clear_secondaries();
         if let Some(window) = &self.window {
             window.set_fullscreen(None);
@@ -923,6 +936,8 @@ impl App {
         }
         self.rx = None;
         self.pending_slide = None;
+        // 停预取是一个自然检查点：把节流中的索引改动落盘，避免退出/收起时丢改动。
+        self.cache.flush_index();
     }
 
     /// 启动/重启预取线程。
@@ -943,6 +958,7 @@ impl App {
         let wanted = self.wanted.clone();
         let status = self.status.clone();
         let layout = self.cfg.display_layout;
+        let network_allowed = self.network_allowed.clone();
 
         thread::spawn(move || {
             let mut source = Source::with_guard(
@@ -954,6 +970,7 @@ impl App {
                 status,
                 layout,
                 guard.clone(),
+                network_allowed,
             );
             loop {
                 if !guard.is_current() {

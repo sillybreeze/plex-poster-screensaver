@@ -605,6 +605,8 @@ fn run_self_test(
         cfg.transition.label(),
         cfg.display_seconds
     );
+    // 索引是节流落盘的，一次性命令退出前必须手动刷一次。
+    source.flush_cache();
 }
 
 fn run_snapshot(
@@ -647,4 +649,5 @@ fn run_snapshot(
             std::process::exit(1);
         }
     }
+    source.flush_cache();
 }

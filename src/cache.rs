@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -19,6 +19,8 @@ const INDEX_FILE: &str = "index.json";
 const INDEX_VERSION: u32 = 1;
 /// 索引最多保留多少条，避免缓存目录长期累积后文件无限增长。
 const MAX_INDEX_ITEMS: usize = 5000;
+/// 索引落盘节流间隔：短时间内多次新增只写一次，避免每张封面都重写整份索引。
+const INDEX_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 /// 临时文件序号，避免同进程内并发写入共用同一个 `.part`/`.tmp`。
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Serialize, Deserialize)]
@@ -52,6 +54,9 @@ pub struct Cache {
     pub hits: u64,
     pub misses: u64,
     index: Arc<Mutex<IndexData>>,
+    /// 索引存在未落盘的改动；和 `last_index_flush` 一起做节流写入。
+    index_dirty: Arc<AtomicBool>,
+    last_index_flush: Arc<Mutex<Instant>>,
     /// 容量上限（字节）；None 表示不限
     max_bytes: Option<u64>,
     last_maintain: Instant,
@@ -111,6 +116,8 @@ impl Cache {
             hits: 0,
             misses: 0,
             index: Arc::new(Mutex::new(IndexData::default())),
+            index_dirty: Arc::new(AtomicBool::new(false)),
+            last_index_flush: Arc::new(Mutex::new(Instant::now())),
             max_bytes: None,
             last_maintain: Instant::now(),
             stores_since_maintain: 0,
@@ -131,6 +138,8 @@ impl Cache {
                 items: index,
                 sections,
             })),
+            index_dirty: Arc::new(AtomicBool::new(false)),
+            last_index_flush: Arc::new(Mutex::new(Instant::now())),
             max_bytes: None,
             last_maintain: Instant::now(),
             stores_since_maintain: 0,
@@ -153,7 +162,9 @@ impl Cache {
             return;
         }
         data.sections = sections.to_vec();
-        self.save_index(&data);
+        self.write_index(&data);
+        // 这次写盘已经把待落盘的新增条目一起带上了。
+        self.index_dirty.store(false, Ordering::Relaxed);
     }
 
     /// 本地索引里还有对应缓存文件的条目；断网时按这个列表播放。
@@ -174,14 +185,59 @@ impl Cache {
     }
 
     /// 记住一个封面已经缓存过的媒体条目，写进 `index.json`。
+    ///
+    /// 这里只标脏，真正的落盘由 [`Cache::flush_index_if_due`] 节流完成：
+    /// 索引可能有几千条（几百 KB），每张新封面都整体重写会造成明显的写放大。
     pub fn remember(&mut self, item: &MediaItem) {
         if !self.is_disk() {
             return;
         }
         let mut data = self.lock_index();
         if merge_item(&mut data.items, item) {
-            self.save_index(&data);
+            self.mark_index_dirty();
         }
+    }
+
+    fn mark_index_dirty(&self) {
+        self.index_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// 有改动且距上次落盘已超过 [`INDEX_FLUSH_INTERVAL`] 时写一次。
+    ///
+    /// 调用方按取图节奏（每张一次）调用即可，实际写盘频率由间隔上限控制。
+    pub fn flush_index_if_due(&self) {
+        if !self.is_disk() || !self.index_dirty.load(Ordering::Relaxed) {
+            return;
+        }
+        let due = {
+            let last = self
+                .last_index_flush
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            last.elapsed() >= INDEX_FLUSH_INTERVAL
+        };
+        if due {
+            self.flush_index();
+        }
+    }
+
+    /// 立即把索引落盘；进程退出、停止预取、维护时调用，保证不丢改动。
+    ///
+    /// 没有未落盘的改动时直接返回，避免每次收起/重启都白写几百 KB。
+    pub fn flush_index(&self) {
+        if !self.is_disk() || !self.index_dirty.load(Ordering::Relaxed) {
+            return;
+        }
+        self.index_dirty.store(false, Ordering::Relaxed);
+        {
+            let mut last = self
+                .last_index_flush
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *last = Instant::now();
+        }
+        let data = self.lock_index();
+        self.write_index(&data);
     }
 
     /// 删除一个损坏的缓存文件；索引条目会在下次在线取图时重新写回。
@@ -190,7 +246,7 @@ impl Cache {
     }
 
     /// 在索引锁内落盘；调用方已经持有 `IndexData` 的锁。
-    fn save_index(&self, data: &IndexData) {
+    fn write_index(&self, data: &IndexData) {
         if !self.is_disk() {
             return;
         }
@@ -286,8 +342,9 @@ impl Cache {
         {
             let mut data = self.lock_index();
             data.items.clear();
-            self.save_index(&data);
+            self.write_index(&data);
         }
+        self.index_dirty.store(false, Ordering::Relaxed);
         self.hits = 0;
         self.misses = 0;
         self.stores_since_maintain = 0;
@@ -501,17 +558,24 @@ impl Cache {
         }
 
         // 索引过滤与落盘在锁内完成；锁只覆盖内存索引和文件提交，不覆盖网络。
+        let pending = self.index_dirty.load(Ordering::Relaxed);
         let mut data = self.lock_index();
         let old_len = data.items.len();
         data.items.retain(|item| self.find(item).is_some());
-        if removed > 0 || data.items.len() != old_len {
+        let changed = removed > 0 || data.items.len() != old_len;
+        if changed {
             log_info!(
                 "缓存维护完成：删除 {removed} 个文件，索引 {} 条",
                 data.items.len()
             );
-            self.save_index(&data);
+        }
+        // 有清理结果，或之前攒着还没落盘的条目，都要在这里写一次。
+        if changed || pending {
+            self.write_index(&data);
         }
         drop(data);
+        // 维护已经写出最新索引，之前的标脏不再需要。
+        self.index_dirty.store(false, Ordering::Relaxed);
         self.last_maintain = Instant::now();
         self.stores_since_maintain = 0;
     }
@@ -556,7 +620,9 @@ fn merge_item(items: &mut Vec<MediaItem>, item: &MediaItem) -> bool {
     }
     items.push(item.clone());
     if items.len() > MAX_INDEX_ITEMS {
-        items.remove(0);
+        // 一次裁到上限：只 remove(0) 一个会让超限的旧索引永远降不下来。
+        let overflow = items.len() - MAX_INDEX_ITEMS;
+        items.drain(0..overflow);
     }
     true
 }
@@ -616,6 +682,11 @@ fn merge_scanned_index(dir: &Path, index: &mut Vec<MediaItem>) {
         return;
     };
     for entry in entries.flatten() {
+        // 索引满了就不再补扫描条目：多出来的文件没有索引只会让
+        // 「文件在、索引里没有」永久存在，每次启动都重复补一遍造成写放大。
+        if index.len() >= MAX_INDEX_ITEMS {
+            break;
+        }
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("jpg") {
             continue;
@@ -934,6 +1005,8 @@ mod tests {
 
         let mut cache = Cache::at(&dir, 30, Naming::Title);
         cache.remember(&it);
+        // 索引落盘是节流的：显式刷一次再模拟重启。
+        cache.flush_index();
         assert!(dir.join("index.json").is_file());
 
         // 模拟重启：重新从磁盘加载索引。
@@ -946,6 +1019,30 @@ mod tests {
         fs::remove_file(dir.join("1479.jpg")).unwrap();
         assert!(cache.offline_items(&[]).is_empty());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_flush_is_throttled_and_forced_on_demand() {
+        let dir = scratch_dir("flush-throttle");
+        let it = item("1479", "阿凡达");
+        fs::write(dir.join("1479.jpg"), b"x").unwrap();
+        let mut cache = Cache::at(&dir, 30, Naming::Title);
+
+        cache.remember(&it);
+        assert!(
+            !dir.join("index.json").exists(),
+            "索引改动应先标脏，不能每张封面都整体重写"
+        );
+        // 间隔没到：按帧调用的 flush_index_if_due 也不该写盘。
+        cache.flush_index_if_due();
+        assert!(!dir.join("index.json").exists());
+        // 强制刷新（退出/停止预取路径）必须落盘。
+        cache.flush_index();
+        assert!(dir.join("index.json").is_file());
+
+        let reloaded = Cache::at(&dir, 30, Naming::Title);
+        assert_eq!(reloaded.offline_items(&[]).len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1043,6 +1140,7 @@ mod tests {
 
         // 模拟在线播放命中这条旧缓存：remember 应补齐媒体库字段。
         cache.remember(&full);
+        cache.flush_index();
         let reloaded = Cache::at(&dir, 30, Naming::Title);
         let offline = reloaded.offline_items(&["Movies".to_string()]);
         assert_eq!(offline.len(), 1);
@@ -1206,6 +1304,8 @@ mod tests {
         a.join().unwrap();
         b.join().unwrap();
 
+        // 两个线程的索引改动都是标脏的，重开前刷一次（真实退出路径也会 flush）。
+        cache.flush_index();
         let reopened = Cache::at(&dir, 30, Naming::Title);
         assert_eq!(reopened.offline_items(&[]).len(), 2);
         assert!(reopened
