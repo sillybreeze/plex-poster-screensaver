@@ -881,13 +881,12 @@ impl Source {
         Ok(self.finish(items, frame))
     }
 
-    fn wall_next(&mut self) -> Result<Slide, String> {
+    fn wall_next(&mut self, network: bool) -> Result<Slide, String> {
         let mut loaded: Vec<(MediaItem, RgbImage)> = Vec::with_capacity(WALL_POSTERS);
         let mut errors = 0usize;
 
-        let network = self.network_allowed.load(Ordering::Relaxed);
         // 缓存优先：屏保未激活或这一轮抽到缓存优先时，不碰网络，先用本地缓存拼墙。
-        let want_online = self.online && network && !self.prefer_cache();
+        let want_online = self.online && !self.prefer_cache(network);
         if want_online {
             let candidates = self.online_wall_items();
             // 取列表过程中可能已经切到离线：已选中的条目仍然保留，
@@ -913,11 +912,17 @@ impl Source {
             errors += self.load_wall_images(offline, WallLoadMode::Cached, &mut loaded);
         }
 
-        // 想走缓存优先但本地实在凑不出墙面时（新装/刚清空缓存），退回在线取一组，
-        // 否则会一直报「没有可用海报」。
-        if loaded.len() < 2 && self.online && network && !want_online {
+        // 本地凑不出墙面（新装/刚清空缓存），或激活后探索模式下墙面不足 2 张时，退回在线补一组。
+        let need_fallback =
+            loaded.is_empty() || (network && self.explore_percent > 0 && loaded.len() < 2);
+        if need_fallback && self.online && !want_online {
             let candidates = self.online_wall_items();
-            errors += self.load_wall_images(candidates, WallLoadMode::Online, &mut loaded);
+            let mode = if self.online {
+                WallLoadMode::Online
+            } else {
+                WallLoadMode::Cached
+            };
+            errors += self.load_wall_images(candidates, mode, &mut loaded);
             self.ensure_current()?;
         }
 
@@ -969,30 +974,23 @@ impl Source {
 
     /// 这一张是否只读缓存（`true` 表示不发任何网络请求）。
     ///
-    /// - 屏保未激活：一律只读缓存，绝不触网。
+    /// - 缓存为空时必须允许在线取图，避免常驻模式下出现「没图就不显示、不显示就不联网」的死锁。
+    /// - 屏保未激活或探索比例为 0：有缓存时一律只读缓存，绝不触网。
     /// - 激活后：留出 `explore_percent` 的比例去下载新封面，其余直接用缓存。
-    /// - 缓存为空或要求 100% 探索时不走缓存优先，避免原地空转。
-    fn prefer_cache(&mut self) -> bool {
-        if !self.network_allowed.load(Ordering::Relaxed) {
+    fn prefer_cache(&mut self, network: bool) -> bool {
+        if !self.has_cached_items() {
+            return false;
+        }
+        if !network || self.explore_percent == 0 {
             return true;
         }
-        if self.explore_percent == 0 {
-            return true;
-        }
-        if self.explore_percent >= 100 || !self.has_cached_items() {
+        if self.explore_percent >= 100 {
             return false;
         }
         (self.next_rand() % 100) >= u64::from(self.explore_percent)
     }
 
-    /// 缓存优先路径：只从本地缓存出图，绝不访问网络。
-    ///
-    /// 返回 `None` 表示本地没有可用内容，由调用方按离线/在线策略继续。
-    fn cached_next(&mut self) -> Result<Option<Slide>, String> {
-        self.ensure_current()?;
-        if self.offline.is_empty() {
-            self.reload_offline();
-        }
+    fn take_cached_slide(&mut self, skip_recent: bool) -> Result<Option<Slide>, String> {
         let count = self.offline.len();
         for _ in 0..count {
             self.ensure_current()?;
@@ -1000,7 +998,7 @@ impl Source {
                 break;
             };
             // 同一次会话里优先避开最近放过的；整池都刚放过时允许重复。
-            if self.recent.contains(&item.rating_key) {
+            if skip_recent && self.recent.contains(&item.rating_key) {
                 self.offline.push_back(item);
                 continue;
             }
@@ -1020,6 +1018,30 @@ impl Source {
         Ok(None)
     }
 
+    /// 缓存优先路径：只从本地缓存出图，绝不访问网络。
+    ///
+    /// 队列尾端全是最近放过的条目时先重载一次队列再试；如果整池都刚放过（例如小缓存），
+    /// 则放宽去重直接允许重复，避免穿透到在线下载。返回 `None` 仅表示本地没有可用内容。
+    fn cached_next(&mut self) -> Result<Option<Slide>, String> {
+        self.ensure_current()?;
+        let mut reloaded = false;
+        if self.offline.is_empty() {
+            self.reload_offline();
+            reloaded = true;
+        }
+        loop {
+            if let Some(slide) = self.take_cached_slide(true)? {
+                return Ok(Some(slide));
+            }
+            if reloaded {
+                break;
+            }
+            self.reload_offline();
+            reloaded = true;
+        }
+        self.take_cached_slide(false)
+    }
+
     /// 结束前把缓存索引落盘（自检/快照这类一次性命令退出时用）。
     pub fn flush_cache(&self) {
         self.cache.flush_index();
@@ -1031,19 +1053,17 @@ impl Source {
         self.cache.maintain_if_due();
         // 索引改动按间隔落盘，避免每张新封面都整体重写 index.json。
         self.cache.flush_index_if_due();
-        // 屏保未激活时不允许联网重连，否则「零网络预热」就失效了。
-        if !self.online
-            && self.network_allowed.load(Ordering::Relaxed)
-            && now >= self.next_reconnect
-        {
+        let network = self.network_allowed.load(Ordering::Relaxed);
+        let needs_bootstrap = !self.has_cached_items();
+        // 屏保未激活且已有缓存时保持零网络；缓存为空时必须允许重连以便首图预热。
+        if !self.online && (network || needs_bootstrap) && now >= self.next_reconnect {
             self.try_reconnect(now);
         }
         if self.layout == DisplayLayout::Wall {
-            return self.wall_next();
+            return self.wall_next(network);
         }
         // 缓存优先：屏保未激活时零网络，激活后也只按比例探索新封面。
-        let network = self.network_allowed.load(Ordering::Relaxed);
-        if self.online && self.prefer_cache() {
+        if self.online && self.prefer_cache(network) {
             if let Some(slide) = self.cached_next()? {
                 self.commit_status(|current| {
                     current.online = true;
@@ -1052,8 +1072,9 @@ impl Source {
                 return Ok(slide);
             }
         }
-        // 只有允许联网时才能走在线取图；隐藏状态下缓存为空也要保持零网络。
-        if self.online && network {
+        // 只有允许联网、或本地已无任何可用缓存（首图预热 / 缓存全损）时才走在线取图。
+        let allow_online = network || !self.has_cached_items();
+        if self.online && allow_online {
             match self.online_next() {
                 Ok(Some(slide)) => {
                     self.commit_status(|current| {
@@ -1550,6 +1571,145 @@ mod tests {
             requests.load(Ordering::SeqCst) > 0,
             "探索模式必须真的请求 Plex"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 常驻隐藏且缓存为空时允许下载首图避免死锁，一旦有缓存后必须恢复零网络。
+    #[test]
+    fn hidden_empty_cache_bootstraps_once_then_stops_network() {
+        let dir = wall_scratch_dir("hidden-bootstrap-single");
+        let png = png_bytes(&dir, "sample", [120, 160, 210]);
+        let (url, _peak, stop, srv, requests) = spawn_mock_plex(png, None, Duration::ZERO);
+        let cache = Cache::open(&dir, 30, crate::config::Naming::Title).unwrap();
+
+        let mut source = single_source(cache, url);
+        source.network_allowed.store(false, Ordering::Relaxed);
+
+        let first = source.next().expect("空缓存常驻模式应允许在线预热首图");
+        assert!(first.items[0].rating_key.starts_with('M'));
+        let after_first = requests.load(Ordering::SeqCst);
+        assert!(after_first > 0, "首图预热必须真的请求 Plex");
+
+        let second = source.next().expect("已有缓存后应继续出图");
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+
+        assert!(second.items[0].rating_key.starts_with('M'));
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            after_first,
+            "已有本地缓存后隐藏状态不得再联网"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 海报墙在常驻隐藏且缓存为空时也必须能在线补足首组，之后回归零网络。
+    #[test]
+    fn hidden_wall_empty_cache_bootstraps_once_then_stops_network() {
+        let dir = wall_scratch_dir("hidden-bootstrap-wall");
+        let png = png_bytes(&dir, "sample", [120, 160, 210]);
+        let (url, _peak, stop, srv, requests) = spawn_mock_plex(png, None, Duration::ZERO);
+        let cache = Cache::open(&dir, 30, crate::config::Naming::Title).unwrap();
+        let cfg = Config {
+            url,
+            token: "tok".to_string(),
+            transcode: false,
+            timeout: 5,
+            ..Config::default()
+        };
+        let mut source = Source::new(
+            Client::new(&cfg),
+            cache,
+            vec![Section {
+                key: "1".to_string(),
+                title: "Movies".to_string(),
+                kind: "movie".to_string(),
+            }],
+            (320, 180),
+            Vec::new(),
+            status::new(),
+            DisplayLayout::Wall,
+        );
+        source.network_allowed.store(false, Ordering::Relaxed);
+
+        let first = source.next().expect("海报墙空缓存应允许在线预热首组");
+        assert_eq!(first.items.len(), 4);
+        let after_first = requests.load(Ordering::SeqCst);
+        assert!(after_first > 0);
+
+        let second = source.next().expect("已有缓存后海报墙应从本地出图");
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+
+        assert_eq!(second.items.len(), 4);
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            after_first,
+            "已有本地缓存后隐藏状态海报墙不得再联网"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 缓存总数 <= 12 张时，recent 很快会覆盖整池；explore_percent=0 时仍应循环复用本地缓存，不得穿透联网。
+    #[test]
+    fn cache_first_small_cache_repeats_without_network() {
+        let dir = wall_scratch_dir("small-cache-repeat");
+        let png = png_bytes(&dir, "sample", [120, 160, 210]);
+        let (url, _peak, stop, srv, requests) = spawn_mock_plex(png, None, Duration::ZERO);
+        let cache = seed_wall_cache(&dir, &[[200, 40, 40], [40, 200, 40]]);
+
+        let mut source = single_source(cache, url);
+        source.explore_percent = 0;
+
+        for round in 0..5 {
+            let slide = source
+                .next()
+                .unwrap_or_else(|e| panic!("第 {round} 轮不应失败: {e}"));
+            assert!(
+                slide.items[0].rating_key.starts_with('W'),
+                "第 {round} 轮应来自本地缓存，实际={}",
+                slide.items[0].rating_key
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "小缓存循环不得穿透联网");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// offline 队尾残留条目全部在 recent 中时，必须触发 reload_offline 而不是卡死或联网。
+    #[test]
+    fn cache_first_reloads_when_offline_tail_is_all_recent() {
+        let dir = wall_scratch_dir("tail-reload");
+        let png = png_bytes(&dir, "sample", [120, 160, 210]);
+        let (url, _peak, stop, srv, requests) = spawn_mock_plex(png, None, Duration::ZERO);
+        let cache = seed_wall_cache(
+            &dir,
+            &[[200, 40, 40], [40, 200, 40], [40, 40, 200], [200, 200, 40]],
+        );
+
+        let mut source = single_source(cache, url);
+        source.explore_percent = 0;
+        // 模拟队尾只剩 W0，且 W0 刚刚播放过。
+        source.offline.retain(|item| item.rating_key == "W0");
+        assert_eq!(source.offline.len(), 1);
+        source.remember("W0");
+
+        let slide = source.next().expect("应能重载离线队列并挑出未放过的图");
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+
+        assert_ne!(
+            slide.items[0].rating_key, "W0",
+            "重载后应优先避开刚放过的 W0"
+        );
+        assert!(slide.items[0].rating_key.starts_with('W'));
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "重载期间不得联网");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -649,7 +649,8 @@ impl App {
             .run_app(&mut self)
             .map_err(|e| format!("事件循环异常: {e}"));
         self.platform = None;
-        // 退出/重启前把节流中的索引改动落盘。
+        // 先停预取线程，确保在途提交在 TaskGate 内结束后再做最后一次刷盘。
+        self.stop_worker();
         self.cache.flush_index();
         result?;
         Ok(if self.restart_requested {
@@ -805,9 +806,6 @@ impl App {
             (size.width.max(1), size.height.max(1))
         });
 
-        // 真正要全屏了：允许预取线程联网补充新封面（整体仍是缓存优先）。
-        self.network_allowed.store(true, Ordering::Relaxed);
-
         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         window.set_visible(true);
         window.focus_window();
@@ -832,6 +830,9 @@ impl App {
             return;
         }
 
+        // 渲染器就绪、确认进入全屏显示后才允许预取线程联网补充新封面（整体仍是缓存优先）。
+        self.network_allowed.store(true, Ordering::Relaxed);
+
         self.current = None;
         self.phase = Phase::Idle;
         self.progress = 0.0;
@@ -855,8 +856,9 @@ impl App {
     /// 有人动了：收起屏保，回到常驻等待。
     fn hide_screensaver(&mut self, now: Instant) {
         log_info!("收起屏保");
-        // 收起后预取线程不再联网，只用本地缓存预热。
+        // 收起后预取线程不再联网，只用本地缓存预热；顺手把活跃期间攒下的索引改动落盘。
         self.network_allowed.store(false, Ordering::Relaxed);
+        self.cache.flush_index();
         self.clear_secondaries();
         if let Some(window) = &self.window {
             window.set_fullscreen(None);

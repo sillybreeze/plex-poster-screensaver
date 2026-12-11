@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,10 +33,23 @@ struct IndexFile {
     sections: Vec<Section>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct IndexData {
     items: Vec<MediaItem>,
     sections: Vec<Section>,
+    dirty: bool,
+    last_flush: Instant,
+}
+
+impl Default for IndexData {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            sections: Vec::new(),
+            dirty: false,
+            last_flush: Instant::now(),
+        }
+    }
 }
 
 /// 封面缓存。默认按「标题_ratingKey」命名，同时认旧版的纯标题和纯 ratingKey 命名。
@@ -54,9 +67,6 @@ pub struct Cache {
     pub hits: u64,
     pub misses: u64,
     index: Arc<Mutex<IndexData>>,
-    /// 索引存在未落盘的改动；和 `last_index_flush` 一起做节流写入。
-    index_dirty: Arc<AtomicBool>,
-    last_index_flush: Arc<Mutex<Instant>>,
     /// 容量上限（字节）；None 表示不限
     max_bytes: Option<u64>,
     last_maintain: Instant,
@@ -116,8 +126,6 @@ impl Cache {
             hits: 0,
             misses: 0,
             index: Arc::new(Mutex::new(IndexData::default())),
-            index_dirty: Arc::new(AtomicBool::new(false)),
-            last_index_flush: Arc::new(Mutex::new(Instant::now())),
             max_bytes: None,
             last_maintain: Instant::now(),
             stores_since_maintain: 0,
@@ -137,9 +145,9 @@ impl Cache {
             index: Arc::new(Mutex::new(IndexData {
                 items: index,
                 sections,
+                dirty: false,
+                last_flush: Instant::now(),
             })),
-            index_dirty: Arc::new(AtomicBool::new(false)),
-            last_index_flush: Arc::new(Mutex::new(Instant::now())),
             max_bytes: None,
             last_maintain: Instant::now(),
             stores_since_maintain: 0,
@@ -162,9 +170,9 @@ impl Cache {
             return;
         }
         data.sections = sections.to_vec();
-        self.write_index(&data);
+        data.dirty = true;
         // 这次写盘已经把待落盘的新增条目一起带上了。
-        self.index_dirty.store(false, Ordering::Relaxed);
+        self.commit_index(&mut data);
     }
 
     /// 本地索引里还有对应缓存文件的条目；断网时按这个列表播放。
@@ -194,50 +202,47 @@ impl Cache {
         }
         let mut data = self.lock_index();
         if merge_item(&mut data.items, item) {
-            self.mark_index_dirty();
+            data.dirty = true;
         }
     }
 
-    fn mark_index_dirty(&self) {
-        self.index_dirty.store(true, Ordering::Relaxed);
+    /// 在索引锁内提交落盘：只有写盘与原子替换都成功才清脏标记并推进节流时钟。
+    fn commit_index(&self, data: &mut IndexData) -> bool {
+        if self.write_index(data) {
+            data.dirty = false;
+            data.last_flush = Instant::now();
+            true
+        } else {
+            false
+        }
     }
 
     /// 有改动且距上次落盘已超过 [`INDEX_FLUSH_INTERVAL`] 时写一次。
     ///
     /// 调用方按取图节奏（每张一次）调用即可，实际写盘频率由间隔上限控制。
     pub fn flush_index_if_due(&self) {
-        if !self.is_disk() || !self.index_dirty.load(Ordering::Relaxed) {
+        if !self.is_disk() {
             return;
         }
-        let due = {
-            let last = self
-                .last_index_flush
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            last.elapsed() >= INDEX_FLUSH_INTERVAL
-        };
-        if due {
-            self.flush_index();
+        let mut data = self.lock_index();
+        if !data.dirty || data.last_flush.elapsed() < INDEX_FLUSH_INTERVAL {
+            return;
         }
+        self.commit_index(&mut data);
     }
 
     /// 立即把索引落盘；进程退出、停止预取、维护时调用，保证不丢改动。
     ///
     /// 没有未落盘的改动时直接返回，避免每次收起/重启都白写几百 KB。
     pub fn flush_index(&self) {
-        if !self.is_disk() || !self.index_dirty.load(Ordering::Relaxed) {
+        if !self.is_disk() {
             return;
         }
-        self.index_dirty.store(false, Ordering::Relaxed);
-        {
-            let mut last = self
-                .last_index_flush
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            *last = Instant::now();
+        let mut data = self.lock_index();
+        if !data.dirty {
+            return;
         }
-        let data = self.lock_index();
-        self.write_index(&data);
+        self.commit_index(&mut data);
     }
 
     /// 删除一个损坏的缓存文件；索引条目会在下次在线取图时重新写回。
@@ -246,9 +251,9 @@ impl Cache {
     }
 
     /// 在索引锁内落盘；调用方已经持有 `IndexData` 的锁。
-    fn write_index(&self, data: &IndexData) {
+    fn write_index(&self, data: &IndexData) -> bool {
         if !self.is_disk() {
-            return;
+            return false;
         }
         let index = IndexFile {
             version: INDEX_VERSION,
@@ -256,17 +261,19 @@ impl Cache {
             sections: data.sections.clone(),
         };
         let Ok(bytes) = serde_json::to_vec(&index) else {
-            return;
+            return false;
         };
         let path = self.dir.join(INDEX_FILE);
         let tmp = self.temp_path("index", "tmp");
         if fs::write(&tmp, bytes).is_err() {
             let _ = fs::remove_file(&tmp);
-            return;
+            return false;
         }
         if fs::rename(&tmp, &path).is_err() {
             let _ = fs::remove_file(&tmp);
+            return false;
         }
+        true
     }
 
     /// 生成唯一的临时文件名，供索引和海报写入共用。
@@ -342,9 +349,9 @@ impl Cache {
         {
             let mut data = self.lock_index();
             data.items.clear();
-            self.write_index(&data);
+            data.dirty = true;
+            self.commit_index(&mut data);
         }
-        self.index_dirty.store(false, Ordering::Relaxed);
         self.hits = 0;
         self.misses = 0;
         self.stores_since_maintain = 0;
@@ -557,8 +564,7 @@ impl Cache {
             }
         }
 
-        // 索引过滤与落盘在锁内完成；锁只覆盖内存索引和文件提交，不覆盖网络。
-        let pending = self.index_dirty.load(Ordering::Relaxed);
+        // 索引过滤与落盘在同一把锁内完成；锁只覆盖内存索引和文件提交，不覆盖网络。
         let mut data = self.lock_index();
         let old_len = data.items.len();
         data.items.retain(|item| self.find(item).is_some());
@@ -568,14 +574,13 @@ impl Cache {
                 "缓存维护完成：删除 {removed} 个文件，索引 {} 条",
                 data.items.len()
             );
+            data.dirty = true;
         }
-        // 有清理结果，或之前攒着还没落盘的条目，都要在这里写一次。
-        if changed || pending {
-            self.write_index(&data);
+        // 有清理结果，或之前攒着还没落盘的条目，都要在锁内一起写盘。
+        if data.dirty {
+            self.commit_index(&mut data);
         }
         drop(data);
-        // 维护已经写出最新索引，之前的标脏不再需要。
-        self.index_dirty.store(false, Ordering::Relaxed);
         self.last_maintain = Instant::now();
         self.stores_since_maintain = 0;
     }
@@ -1330,6 +1335,51 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "不应留下临时文件: {leftovers:?}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_retains_dirty_flag_after_write_failure() {
+        let dir = scratch_dir("flush-retry");
+        let it = item("1479", "阿凡达");
+        fs::write(dir.join("1479.jpg"), b"x").unwrap();
+        let mut cache = Cache::at(&dir, 30, Naming::Title);
+
+        cache.remember(&it);
+        // 用同名目录挡住 index.json，模拟重命名失败。
+        fs::create_dir(dir.join("index.json")).unwrap();
+        cache.flush_index();
+        assert!(dir.join("index.json").is_dir());
+
+        fs::remove_dir(dir.join("index.json")).unwrap();
+        cache.flush_index();
+        assert!(
+            dir.join("index.json").is_file(),
+            "写盘失败后应保留脏标记，下次 flush 可重试落盘"
+        );
+
+        let reloaded = Cache::at(&dir, 30, Naming::Title);
+        assert_eq!(reloaded.offline_items(&[]).len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maintain_flushes_pending_dirty_when_nothing_removed() {
+        let dir = scratch_dir("maintain-flush");
+        let it = item("1479", "阿凡达");
+        fs::write(dir.join("1479.jpg"), b"x").unwrap();
+        let mut cache = Cache::at(&dir, 30, Naming::Title);
+
+        cache.remember(&it);
+        assert!(!dir.join("index.json").exists());
+        cache.maintain();
+        assert!(
+            dir.join("index.json").is_file(),
+            "即使维护没删文件，待落盘的新增条目也必须一起落盘"
+        );
+
+        let reloaded = Cache::at(&dir, 30, Naming::Title);
+        assert_eq!(reloaded.offline_items(&[]).len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -594,6 +594,7 @@ fn run_self_test(
             }
             Err(err) => {
                 log_error!("自检失败: {err}");
+                source.flush_cache();
                 std::process::exit(1);
             }
         }
@@ -635,6 +636,8 @@ fn run_snapshot(
             std::process::exit(1);
         }
     };
+    // 索引是节流落盘的，取图完成后立刻落盘，避免后续导出 PNG 失败时丢索引。
+    source.flush_cache();
 
     let mut buffer = vec![0u32; (size.0 * size.1) as usize];
     render::draw_frame(&slide.frame, 0.0, (1.0, 0.0), &mut buffer, true);
@@ -649,5 +652,4 @@ fn run_snapshot(
             std::process::exit(1);
         }
     }
-    source.flush_cache();
 }
