@@ -263,19 +263,26 @@ impl PauseState {
         self.locked || self.suspended || self.display_off
     }
 
-    fn reason(&self, now: Instant) -> &'static str {
-        if self.manual_until.is_some_and(|until| now < until) {
-            "手动暂停"
-        } else if self.locked {
-            "锁屏"
+    fn reason(&self, now: Instant) -> String {
+        if let Some(until) = self.manual_until.filter(|until| now < *until) {
+            // 向上取整：剩 30 秒也显示「剩余 1 分钟」，而不是 0。
+            let minutes = until
+                .saturating_duration_since(now)
+                .as_secs()
+                .div_ceil(60)
+                .max(1);
+            return format!("手动暂停（剩余 {minutes} 分钟）");
+        }
+        if self.locked {
+            "锁屏".to_string()
         } else if self.suspended {
-            "休眠"
+            "休眠".to_string()
         } else if self.display_off {
-            "显示器关闭"
+            "显示器关闭".to_string()
         } else if self.dnd {
-            "全屏应用/演示"
+            "全屏应用/演示".to_string()
         } else {
-            ""
+            String::new()
         }
     }
 
@@ -1463,7 +1470,7 @@ impl App {
 
     fn sync_status(&self, now: Instant) {
         let paused = self.pause.is_paused(now);
-        let reason = self.pause.reason(now).to_string();
+        let reason = self.pause.reason(now);
         status::update(&self.status, |current| {
             if current.paused != paused || current.pause_reason != reason {
                 current.paused = paused;

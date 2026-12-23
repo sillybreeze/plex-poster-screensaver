@@ -46,12 +46,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, GWL_STYLE, HICON,
     HMENU, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MENU_ITEM_FLAGS, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
-    PBT_POWERSETTINGCHANGE, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SM_CYSMICON, SW_SHOWNORMAL,
-    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_CAPTION,
-    WS_MAXIMIZE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SM_CYSMICON,
+    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WS_CAPTION, WS_MAXIMIZE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use winit::event_loop::EventLoopProxy;
 
@@ -67,7 +67,6 @@ const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
 
 const MENU_PLAY: usize = 10;
-const MENU_PAUSE: usize = 11;
 const MENU_RESUME: usize = 12;
 const MENU_CONFIG: usize = 20;
 const MENU_CACHE: usize = 21;
@@ -75,6 +74,34 @@ const MENU_LOGS: usize = 22;
 const MENU_SETTINGS: usize = 23;
 const MENU_RESTART: usize = 24;
 const MENU_QUIT: usize = 30;
+
+/// 「暂停自动触发」子菜单里的预设时长（分钟）。
+const PAUSE_PRESETS: &[(usize, &str)] = &[
+    (15, "15 分钟"),
+    (30, "30 分钟"),
+    (60, "1 小时"),
+    (120, "2 小时"),
+    (240, "4 小时"),
+    (480, "8 小时"),
+];
+/// 菜单项 ID 编码暂停分钟数：`MENU_PAUSE_BASE + 分钟`（1–1440）。
+const MENU_PAUSE_BASE: usize = 1000;
+const MENU_PAUSE_CUSTOM: usize = 5000;
+
+fn pause_minutes_from_id(id: usize) -> Option<u32> {
+    let minutes = id.checked_sub(MENU_PAUSE_BASE)?;
+    if (1..=crate::pause_dialog::MAX_MINUTES as usize).contains(&minutes) {
+        Some(minutes as u32)
+    } else {
+        None
+    }
+}
+
+fn pause_for(minutes: u32) {
+    send_event(UserEvent::PauseFor(Duration::from_secs(
+        u64::from(minutes) * 60,
+    )));
+}
 
 /// 设置进程通过这个窗口消息请求正在运行的后台实例重启。
 const WM_RESTART: u32 = WM_APP + 42;
@@ -332,7 +359,7 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_COMMAND => {
-            handle_menu(wparam.0 & 0xffff);
+            handle_menu(hwnd, wparam.0 & 0xffff);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -638,7 +665,7 @@ fn show_menu(hwnd: HWND) {
 
         append(menu, MF_SEPARATOR, 0, "");
         append(menu, MF_STRING, MENU_PLAY, "立即播放");
-        append(menu, MF_STRING, MENU_PAUSE, "暂停自动触发 1 小时");
+        append_pause_submenu(menu);
         let resume = if status.paused {
             MF_STRING
         } else {
@@ -681,10 +708,35 @@ fn append(
     }
 }
 
-fn handle_menu(id: usize) {
+/// 「暂停自动触发」子菜单：常用预设时长 + 自定义…
+fn append_pause_submenu(menu: HMENU) {
+    unsafe {
+        let Ok(sub) = CreatePopupMenu() else {
+            // 子菜单创建失败也要保持可用：退化成原来的 1 小时项。
+            append(menu, MF_STRING, MENU_PAUSE_BASE + 60, "暂停自动触发 1 小时");
+            return;
+        };
+        for &(minutes, label) in PAUSE_PRESETS {
+            append(sub, MF_STRING, MENU_PAUSE_BASE + minutes, label);
+        }
+        append(sub, MF_SEPARATOR, 0, "");
+        append(sub, MF_STRING, MENU_PAUSE_CUSTOM, "自定义…");
+        append(menu, MF_POPUP, sub.0 as usize, "暂停自动触发");
+    }
+}
+
+fn handle_menu(hwnd: HWND, id: usize) {
+    if let Some(minutes) = pause_minutes_from_id(id) {
+        pause_for(minutes);
+        return;
+    }
     match id {
         MENU_PLAY => send_event(UserEvent::StartNow),
-        MENU_PAUSE => send_event(UserEvent::PauseFor(Duration::from_secs(3600))),
+        MENU_PAUSE_CUSTOM => {
+            if let Some(minutes) = crate::pause_dialog::ask_minutes(hwnd) {
+                pause_for(minutes);
+            }
+        }
         MENU_RESUME => send_event(UserEvent::ResumeAuto),
         MENU_RESTART => send_event(UserEvent::Restart),
         MENU_QUIT => send_event(UserEvent::Quit),
@@ -1088,5 +1140,29 @@ mod tests {
         assert!(!is_low_rid(0x2000)); // Medium
         assert!(!is_low_rid(0x3000)); // High
         assert!(process_integrity_rid().is_some());
+    }
+
+    #[test]
+    fn pause_menu_ids_round_trip_to_minutes() {
+        use super::{
+            pause_minutes_from_id, MENU_PAUSE_BASE, MENU_PAUSE_CUSTOM, MENU_PLAY, PAUSE_PRESETS,
+        };
+
+        for &(minutes, _) in PAUSE_PRESETS {
+            assert_eq!(
+                pause_minutes_from_id(MENU_PAUSE_BASE + minutes),
+                Some(minutes as u32),
+                "预设 {minutes} 分钟应能解码回菜单 ID"
+            );
+        }
+        assert_eq!(pause_minutes_from_id(MENU_PAUSE_BASE + 1), Some(1));
+        assert_eq!(pause_minutes_from_id(MENU_PAUSE_BASE + 1440), Some(1440));
+
+        // 边界外/其它菜单项不能被当成暂停时长。
+        assert_eq!(pause_minutes_from_id(MENU_PAUSE_BASE), None);
+        assert_eq!(pause_minutes_from_id(MENU_PAUSE_BASE + 1441), None);
+        assert_eq!(pause_minutes_from_id(MENU_PAUSE_CUSTOM), None);
+        assert_eq!(pause_minutes_from_id(MENU_PLAY), None);
+        assert_eq!(pause_minutes_from_id(0), None);
     }
 }

@@ -143,6 +143,7 @@ mod idle;
 mod layout;
 mod logging;
 mod media;
+mod pause_dialog;
 mod platform;
 mod plex;
 mod render;
